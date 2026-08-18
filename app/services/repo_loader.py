@@ -16,7 +16,25 @@ from app.models.schemas import RepositoryFileInfo, RepositoryFileRecord, Reposit
 
 
 REMOTE_SOURCE_RE = re.compile(r"^(?:https?://|ssh://|git@|git://)", re.IGNORECASE)
-DEFAULT_SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+DEFAULT_SKIP_DIRS = {
+	".git",
+	".hg",
+	".svn",
+	"__pycache__",
+	".mypy_cache",
+	".pytest_cache",
+	".ruff_cache",
+	".venv",
+	"venv",
+	"node_modules",
+	"build",
+	"dist",
+	".idea",
+	".vscode",
+	".repo_cache",
+	"chroma_data",
+	"docs",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +220,19 @@ def iter_repository_files(
 				line_count=None,
 				chunk_count=0,
 				skipped_reason=skipped_reason or "unreadable file",
+			)
+			yield skipped_info
+			continue
+		if not content.strip():
+			skipped_info = RepositoryFileInfo(
+				file_path=str(file_path),
+				extension=extension,
+				language=None,
+				is_binary=False,
+				size_bytes=size_bytes,
+				line_count=0,
+				chunk_count=0,
+				skipped_reason="empty file",
 			)
 			yield skipped_info
 			continue

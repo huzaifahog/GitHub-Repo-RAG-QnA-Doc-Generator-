@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -23,40 +24,67 @@ class GenerationBackend(Protocol):
 		...
 
 
+class LocalFallbackBackend:
+	def answer_question(self, prompt: str, question: str, chunks: list[RetrievedChunk]) -> str:
+		if not chunks:
+			return "I could not find enough repository context to answer that question reliably."
+		terms = [term.lower() for term in re.findall(r"[A-Za-z0-9_]+", question) if term.strip()]
+		scored = []
+		for chunk in chunks:
+			text = (chunk.content + " " + (chunk.metadata.symbol_name or "")).lower()
+			score = sum(1 for term in terms if term in text)
+			scored.append((score, chunk))
+		scored.sort(key=lambda item: item[0], reverse=True)
+		selected = [chunk for _, chunk in scored[: min(3, len(scored))]]
+		parts = []
+		for chunk in selected:
+			location = f"{chunk.metadata.file_path}:{chunk.metadata.start_line}-{chunk.metadata.end_line}"
+			parts.append(f"{chunk.metadata.symbol_name or Path(chunk.metadata.file_path).stem} ({location})\n{chunk.content.strip()}")
+		return "Based on the indexed repository context, the most relevant evidence is:\n\n" + "\n\n".join(parts)
+
+	def generate_document(self, prompt: str, file_path: str, chunks: list[RetrievedChunk]) -> str:
+		file_name = Path(file_path).name or file_path
+		if not chunks:
+			return f"# {file_name}\n\nNo repository context was available for this file."
+		content = "\n\n".join(chunk.content.strip() for chunk in chunks if chunk.content.strip())
+		header = f"# {file_name}\n\n"
+		summary = "This file is documented from the repository context currently indexed in the local vector store.\n\n"
+		return header + summary + content[:6000].strip() + "\n"
+
+
 def _build_backend() -> GenerationBackend:
-	if settings.llm_provider != "anthropic":
-		raise NotImplementedError("Only Anthropic generation is wired in this workspace")
+	if settings.llm_provider == "anthropic" and settings.anthropic_api_key:
+		class AnthropicBackend:
+			def __init__(self, model: str) -> None:
+				self.client = Anthropic(api_key=settings.anthropic_api_key)
+				self.model = model
 
-	class AnthropicBackend:
-		def __init__(self, model: str) -> None:
-			self.client = Anthropic(api_key=settings.anthropic_api_key)
-			self.model = model
+			def _extract_text(self, message: Any) -> str:
+				parts: list[str] = []
+				for block in getattr(message, "content", []) or []:
+					text = getattr(block, "text", None)
+					if text:
+						parts.append(str(text))
+				return "".join(parts).strip()
 
-		def _extract_text(self, message: Any) -> str:
-			parts: list[str] = []
-			for block in getattr(message, "content", []) or []:
-				text = getattr(block, "text", None)
-				if text:
-					parts.append(str(text))
-			return "".join(parts).strip()
+			def answer_question(self, prompt: str, question: str, chunks: list[RetrievedChunk]) -> str:
+				message = self.client.messages.create(
+					model=self.model,
+					max_tokens=1024,
+					messages=[{"role": "user", "content": prompt}],
+				)
+				return self._extract_text(message)
 
-		def answer_question(self, prompt: str, question: str, chunks: list[RetrievedChunk]) -> str:
-			message = self.client.messages.create(
-				model=self.model,
-				max_tokens=1024,
-				messages=[{"role": "user", "content": prompt}],
-			)
-			return self._extract_text(message)
+			def generate_document(self, prompt: str, file_path: str, chunks: list[RetrievedChunk]) -> str:
+				message = self.client.messages.create(
+					model=self.model,
+					max_tokens=2048,
+					messages=[{"role": "user", "content": prompt}],
+				)
+				return self._extract_text(message)
 
-		def generate_document(self, prompt: str, file_path: str, chunks: list[RetrievedChunk]) -> str:
-			message = self.client.messages.create(
-				model=self.model,
-				max_tokens=2048,
-				messages=[{"role": "user", "content": prompt}],
-			)
-			return self._extract_text(message)
-
-	return AnthropicBackend(settings.llm_model)
+		return AnthropicBackend(settings.llm_model)
+	return LocalFallbackBackend()
 
 
 @dataclass(slots=True)
